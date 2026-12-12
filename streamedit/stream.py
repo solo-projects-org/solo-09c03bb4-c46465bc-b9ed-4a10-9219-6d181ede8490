@@ -29,6 +29,10 @@ class StreamClosed(Exception):
     pass
 
 
+class StreamBusy(Exception):
+    """A push request is already in flight on this stream."""
+
+
 class Session:
     def __init__(self, manager: "StreamManager", sid: str, root: Path,
                  sandbox: Path, manifest: Dict[str, Dict]):
@@ -61,6 +65,13 @@ class Session:
         self.merged_files: List[str] = []
         self.last_result: Optional[Tuple[int, Dict]] = None
 
+        # Push transaction state: exactly one HTTP push may be in flight.
+        # While it is, finish/merge/cancel report busy and a second push is
+        # rejected; the checkpoint lets a truncated push roll back counters,
+        # item log, sandbox files and the conflict-check scope.
+        self.push_active = False
+        self._checkpoint: Optional[Dict] = None
+
         self.recent: collections.deque = collections.deque(maxlen=RECENT_RING)
         self._items_path = root / "items.jsonl"
         self._items_fp = open(self._items_path, "ab")
@@ -90,6 +101,125 @@ class Session:
             pass
 
     # -------------------------------------------------------------- push
+    def begin_push(self) -> None:
+        """Open a push transaction for one HTTP request.
+
+        Only one push may be in flight per stream.  A checkpoint of every
+        mutable piece of session state is taken so a truncated request body
+        can be rolled back completely (计数、明细、沙箱、冲突检查范围).
+        """
+        with self.lock:
+            if self.status != "open":
+                raise StreamClosed("stream %s is %s" % (self.id, self.status))
+            if self.push_active:
+                raise StreamBusy("stream %s already has a push in flight" % self.id)
+            self.push_active = True
+            self._checkpoint = self._make_checkpoint_locked()
+
+    def end_push(self, ok: bool) -> None:
+        """Close the push transaction: commit when ``ok`` else roll back."""
+        with self.lock:
+            try:
+                if ok:
+                    ck = self._checkpoint
+                    if ck is not None:
+                        self._discard_backups(ck)
+                    self.flush_items()
+                else:
+                    self._rollback_push_locked()
+            finally:
+                self._checkpoint = None
+                self.push_active = False
+                self.updated_at = time.time()
+
+    def _make_checkpoint_locked(self) -> Dict:
+        self.flush_items()
+        try:
+            items_size = os.fstat(self._items_fp.fileno()).st_size
+        except OSError:
+            items_size = 0
+        backup_dir = self.root / "rollback"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        return {
+            "parser": self.parser.get_state(),
+            "utf8_state": self._utf8_decoder.getstate(),
+            "utf8_ok": self._utf8_ok,
+            "fatal": self.fatal,
+            "bytes_received": self.bytes_received,
+            "blocks": self.blocks,
+            "items_ok": self.items_ok,
+            "items_rejected": self.items_rejected,
+            "bad_blocks": self.bad_blocks,
+            "last_push_explain_delta": self.last_push_explain_delta,
+            "touched": set(self.touched),
+            "recent": list(self.recent),
+            "items_size": items_size,
+            "backup_dir": backup_dir,
+            "backups": {},  # rel -> backup path, created lazily before copy-up
+        }
+
+    def _rollback_push_locked(self) -> None:
+        ck = self._checkpoint
+        if ck is None:
+            return
+        # Parser + incremental UTF-8 decoder (mid-char / mid-tag resume state).
+        self.parser.set_state(ck["parser"])
+        try:
+            self._utf8_decoder.setstate(ck["utf8_state"])
+        except Exception:  # noqa: BLE001 - never leave a broken decoder
+            self._utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
+        self._utf8_ok = ck["utf8_ok"]
+        self.fatal = ck["fatal"]
+        # Counters.
+        self.bytes_received = ck["bytes_received"]
+        self.blocks = ck["blocks"]
+        self.items_ok = ck["items_ok"]
+        self.items_rejected = ck["items_rejected"]
+        self.bad_blocks = ck["bad_blocks"]
+        self.last_push_explain_delta = ck["last_push_explain_delta"]
+        # Conflict-check scope.
+        self.touched = set(ck["touched"])
+        # Item records: in-memory window + on-disk JSONL log.
+        self.recent = collections.deque(ck["recent"], maxlen=RECENT_RING)
+        try:
+            self._items_fp.flush()
+            os.ftruncate(self._items_fp.fileno(), ck["items_size"])
+        except OSError:
+            pass
+        self._unsynced_items = 0
+        # Sandbox: restore every file this push modified (hardlink backups).
+        for rel, bkp in ck["backups"].items():
+            dst = self.sandbox.joinpath(*rel.split("/"))
+            try:
+                os.replace(bkp, dst)
+            except OSError:
+                pass
+        self._discard_backups(ck)
+
+    @staticmethod
+    def _discard_backups(ck: Dict) -> None:
+        for bkp in ck["backups"].values():
+            try:
+                os.unlink(bkp)
+            except OSError:
+                pass
+        try:
+            ck["backup_dir"].rmdir()
+        except OSError:
+            pass
+
+    def _backup_sandbox_file_locked(self, rel: str, sb_path: Path) -> None:
+        """Snapshot ``sb_path`` before this push modifies it (hardlink)."""
+        ck = self._checkpoint
+        if ck is None or rel in ck["backups"]:
+            return
+        bkp = ck["backup_dir"] / ("f%06d" % len(ck["backups"]))
+        try:
+            os.link(sb_path, bkp)
+        except OSError:
+            shutil.copy2(sb_path, bkp)
+        ck["backups"][rel] = bkp
+
     def push(self, data: bytes) -> Dict:
         with self.lock:
             if self.status != "open":
@@ -112,6 +242,9 @@ class Session:
             for kind, payload in events:
                 self._handle_event(kind, payload)
 
+            # Make every directive closed by this chunk immediately visible
+            # to the items endpoint (网页「刷新明细」及时显示预演结果).
+            self.flush_items()
             self.updated_at = time.time()
             return self.snapshot_locked()
 
@@ -203,6 +336,9 @@ class Session:
             # hardlinks to the workspace, so replace via temp+rename in the
             # sandbox directory to break the link without touching the real
             # workspace file.  Session lock makes this single-threaded.
+            # Back up the pre-push inode first so a truncated push can roll
+            # the sandbox back byte-for-byte.
+            self._backup_sandbox_file_locked(rel, sb_path)
             sb_path.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp_name = tempfile.mkstemp(prefix=SANDBOX_TMP_PREFIX, dir=str(sb_path.parent))
             try:
@@ -239,6 +375,9 @@ class Session:
             "status": self.status,
             "open": self.status == "open",
             "released": self.released,
+            "push_active": self.push_active,
+            "pushActive": self.push_active,
+            "busy": self.push_active,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "bytes_received": self.bytes_received,
@@ -270,6 +409,10 @@ class Session:
 
     def read_items(self, limit: int = 100, offset: int = 0, tail: bool = False) -> List[Dict]:
         """Paginate the JSONL item log without loading it all into RAM."""
+        with self.lock:
+            return self._read_items_locked(limit=limit, offset=offset, tail=tail)
+
+    def _read_items_locked(self, limit: int = 100, offset: int = 0, tail: bool = False) -> List[Dict]:
         if not self._items_path.exists():
             return []
         records: List[Dict] = []
@@ -307,14 +450,30 @@ class Session:
     def all_items_for_result(self) -> List[Dict]:
         total = self.blocks
         if total <= ITEMS_INLINE_LIMIT:
-            return self.read_items(limit=ITEMS_INLINE_LIMIT, offset=0)
-        return self.read_items(limit=200, tail=True)
+            return self._read_items_locked(limit=ITEMS_INLINE_LIMIT, offset=0)
+        return self._read_items_locked(limit=200, tail=True)
 
     # ------------------------------------------------------------ finish
     def finish(self, action: str) -> Tuple[int, Dict]:
         with self.lock:
             if self.status in TERMINAL_STATUSES and self.last_result is not None:
                 return self.last_result
+
+            if self.push_active:
+                # A push request is in flight: report busy immediately.
+                # No files are written and the stream is NOT closed; the
+                # caller may finish once the push has completed (推送期间
+                # 合入应立即报忙，不写文件也不关流).
+                body = {
+                    "ok": False,
+                    "error": "stream_busy",
+                    "code": "stream_busy",
+                    "busy": True,
+                    "action": action,
+                    "message": "push in progress; retry %s after the push completes" % action,
+                    **self.snapshot_locked(),
+                }
+                return (409, body)
 
             if action == "cancel":
                 self.status = "cancelled"

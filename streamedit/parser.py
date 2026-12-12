@@ -180,7 +180,8 @@ class EdStreamParser:
 
         Returns ``None`` when the stream is well-formed at the tag level,
         otherwise ``"unclosed_ed"`` when an ``<ed>`` was opened without a
-        matching ``</ed>``.  Trailing outer bytes are counted as explanation.
+        matching ``</ed>`` (including an over-limit body still waiting for
+        its close tag).  Trailing outer bytes are counted as explanation.
         """
         if self.state == "outer":
             if self.pos < len(self.buf):
@@ -188,6 +189,36 @@ class EdStreamParser:
                 self.pos = len(self.buf)
             return None
         return "unclosed_ed"
+
+    # ------------------------------------------------------- checkpointing
+    def get_state(self) -> Tuple:
+        """Snapshot the complete scanner state.
+
+        Bounded: the retained buffer tail is at most ``len(tag)-1`` bytes
+        and the accumulated body is capped at 64 KiB, so a snapshot never
+        holds more than ~64 KiB regardless of stream length.
+        """
+        return (
+            bytes(self.buf),
+            self.pos,
+            self.state,
+            self.explain_bytes,
+            self.closed_blocks,
+            bytes(self.body),
+            self.body_len,
+        )
+
+    def set_state(self, state: Tuple) -> None:
+        """Restore a snapshot produced by :meth:`get_state`."""
+        (buf, pos, scan_state, explain, closed, body, body_len) = state
+        self.buf = bytearray(buf)
+        self.pos = pos
+        self.state = scan_state
+        self.explain_bytes = explain
+        self.closed_blocks = closed
+        self.body = bytearray(body)
+        self.body_len = body_len
+        self._events = []
 
     # ------------------------------------------------------------- state mach
     def _drive(self) -> None:
@@ -255,12 +286,13 @@ class EdStreamParser:
             self.pos = cut
             return False
 
-        # The raw body has crossed 64 KiB before any closing tag: enter the
-        # skip state and emit the single bad item for this block.
-        self.closed_blocks += 1
-        self._events.append(("bad", "body_too_large"))
+        # The raw body has crossed 64 KiB before any closing tag: drop the
+        # buffer and enter the skip state.  The single bad item is recorded
+        # only when the closing ``</ed>`` has fully arrived (spec: 等
+        # ``</ed>`` 收齐才记一个坏项); if the stream ends first, finish()
+        # reports "unclosed_ed" and nothing is recorded for this block.
         self.body = bytearray()
-        self.body_len = total
+        self.body_len = 0
         self.state = "skip"
         self.pos = len(b) - k
         return False
@@ -268,6 +300,10 @@ class EdStreamParser:
     def _drive_skip(self, b: bytearray) -> bool:
         j = b.find(ED_CLOSE, self.pos)
         if j >= 0:
+            # The over-limit block is now fully delimited: record exactly one
+            # bad item and resume normal scanning after the close tag.
+            self.closed_blocks += 1
+            self._events.append(("bad", "body_too_large"))
             self.pos = j + len(ED_CLOSE)
             self.state = "outer"
             return True

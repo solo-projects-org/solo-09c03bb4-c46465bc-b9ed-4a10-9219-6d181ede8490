@@ -126,9 +126,11 @@
           <p>指令形如 <code>&lt;ed&gt;&lt;p&gt;路径&lt;/p&gt;&lt;o&gt;旧串&lt;/o&gt;&lt;n&gt;新串&lt;/n&gt;&lt;/ed&gt;</code>。</p>
           <ul>
             <li><code>&lt;ed&gt;</code> 至 <code>&lt;/ed&gt;</code> 之外的所有字节（含散落的 <code>&lt;</code>）只计入<strong>说明字节</strong>。</li>
-            <li>体内原始字节 ≤ 64 KiB；超限则跳到本块闭合，只记 <strong>1 个坏项</strong>，后续块继续解析。</li>
+            <li>体内原始字节 ≤ 64 KiB；超限则等本块 <code>&lt;/ed&gt;</code> 收齐后只记 <strong>1 个坏项</strong>，后续块继续解析。</li>
             <li>三个字段无重名，字段间仅允许空白；实体单遍解码 5 种：<code>&amp;lt; &amp;gt; &amp;amp; &amp;quot; &amp;apos;</code>。</li>
             <li>沙箱中 p 存在、o 非空且<strong>唯一匹配起点</strong>、替换 n 后 ≤ 256 KiB 才改沙箱；否则仅拒该项并记因。</li>
+            <li>单次推送是事务：实收字节少于 Content-Length 或 chunked 缺结束块 → 400，计数 / 明细 / 沙箱 / 冲突检查范围全部回滚。</li>
+            <li>推送进行中，合入 / 取消立即报忙（409 stream_busy），不写文件也不关流；推送完成后再合入。</li>
             <li>流中坏 UTF-8 或收尾时仍有未闭合 <code>&lt;ed&gt;</code>：整流作废，不产生合入。</li>
             <li>合入只校验本流改过的文件：与开流快照一致则原子写回；任一已变返回 <code>409</code> 并列出冲突文件，工作区保持原态。</li>
             <li>任意字节切分（含劈开多字节 UTF-8 与标签）与整块结果完全一致。</li>

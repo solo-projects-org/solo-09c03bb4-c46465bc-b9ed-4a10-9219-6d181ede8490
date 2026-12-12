@@ -6,6 +6,7 @@ against a running server:  BASE_URL=http://127.0.0.1:8080 python3 scripts/selfte
 """
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 BASE = os.environ.get("BASE_URL", "").rstrip("/")
@@ -107,6 +109,54 @@ def ed(p, o, n):
     return ("<ed><p>%s</p><o>%s</o><n>%s</n></ed>" % (p, o, n)).encode("utf-8")
 
 
+def wait_until(fn, timeout=6.0, interval=0.05):
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            if fn():
+                return True
+        except Exception:
+            pass
+        time.sleep(interval)
+    return False
+
+
+def raw_conn():
+    u = urlsplit(BASE)
+    return socket.create_connection((u.hostname, u.port or 80), timeout=20)
+
+
+def read_http_response(sock):
+    """Read one HTTP/1.x response: returns (status, headers, body)."""
+    f = sock.makefile("rb")
+    line = f.readline().decode("latin1").strip()
+    parts = line.split(" ", 2)
+    status = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+    headers = {}
+    while True:
+        hline = f.readline()
+        if hline in (b"\r\n", b"\n", b""):
+            break
+        k, _, v = hline.decode("latin1").partition(":")
+        headers[k.strip().lower()] = v.strip()
+    body = b""
+    if "content-length" in headers:
+        n = int(headers["content-length"])
+        while len(body) < n:
+            chunk = f.read(n - len(body))
+            if not chunk:
+                break
+            body += chunk
+    else:
+        body = f.read()
+    return status, headers, body
+
+
+def raw_push_head(sid, extra):
+    return ("POST /api/streams/%s/push HTTP/1.1\r\nHost: t\r\n"
+            "Content-Type: application/octet-stream\r\n%s\r\n" % (sid, extra))
+
+
 def main():
     global BASE
     proc = None
@@ -134,6 +184,9 @@ def main():
         test_conflict_409()
         test_validation_reasons()
         test_aliases_and_concurrency()
+        test_push_busy_during_inflight()
+        test_truncated_push_rollback()
+        test_oversize_timing_and_resume()
         test_metrics()
     finally:
         if proc is not None:
@@ -454,6 +507,212 @@ def test_aliases_and_concurrency():
     check("unknown stream 404", st == 404, st)
     st, body = j("GET", "/api/streams")
     check("stream list endpoint", st == 200 and "streams" in body, st)
+
+
+def test_push_busy_during_inflight():
+    print("\n[11] merge during an in-flight chunked push -> busy; merge after -> z")
+    put_file("a", "x")
+    sid = open_stream()
+
+    # Agent streams two directives in ONE chunked push: a: x->y, then y->z.
+    sock = raw_conn()
+    sock.sendall(raw_push_head(sid, "Transfer-Encoding: chunked\r\n"
+                                   "Connection: close\r\n").encode())
+    ed1 = b"<ed><p>a</p><o>x</o><n>y</n></ed>"
+    sock.sendall(("%x\r\n" % len(ed1)).encode() + ed1 + b"\r\n")
+
+    # 查在途: the in-flight push and its first closed directive are visible.
+    ok = wait_until(lambda: j("GET", "/api/streams/%s" % sid)[1].get("push_active"))
+    check("in-flight push visible via query (push_active)", ok)
+    st, s1 = j("GET", "/api/streams/%s" % sid)
+    check("first directive rehearsed during push",
+          s1.get("items_ok") == 1 and s1.get("touched_files") == ["a"], s1)
+    st, it = j("GET", "/api/streams/%s/items?tail=1&limit=5" % sid)
+    check("items log timely shows the closed directive (刷新明细)",
+          st == 200 and any(i.get("path") == "a" and i.get("status") == "ok"
+                            for i in it.get("items", [])), it)
+
+    # 首条刚到就点「合入」-> 立即报忙，不写文件也不关流。
+    st, body = finish(sid)
+    check("merge during push -> 409 stream_busy",
+          st == 409 and body.get("error") == "stream_busy" and body.get("busy") is True,
+          (st, body))
+    check("busy merge left stream open", body.get("status") == "open", body.get("status"))
+    st, a = get_raw("a")
+    check("busy merge wrote nothing (a still x)", st == 200 and a == b"x", (st, a))
+    st, s2 = j("GET", "/api/streams/%s" % sid)
+    check("stream still open/pushing after busy",
+          s2.get("status") == "open" and s2.get("push_active") is True, s2)
+    # cancel is equally refused while pushing
+    st, body = j("POST", "/api/streams/%s/cancel" % sid, body={})
+    check("cancel during push -> 409 busy, stream open",
+          st == 409 and body.get("error") == "stream_busy"
+          and body.get("status") == "open", (st, body))
+
+    # 传完: second directive + terminal chunk.
+    ed2 = b"<ed><p>a</p><o>y</o><n>z</n></ed>"
+    sock.sendall(("%x\r\n" % len(ed2)).encode() + ed2 + b"\r\n" + b"0\r\n\r\n")
+    st, _h, resp = read_http_response(sock)
+    sock.close()
+    check("chunked push completes 200", st == 200, (st, resp[:200]))
+    try:
+        pj = json.loads(resp.decode("utf-8"))
+    except Exception:
+        pj = {}
+    check("push applied both directives", pj.get("items_ok") == 2
+          and pj.get("blocks") == 2 and pj.get("push_active") is False, pj)
+
+    # 传完再合入 -> a 应变成 z。
+    st, m = finish(sid)
+    check("merge after completed push", st == 200 and m.get("status") == "merged", (st, m))
+    st, a = get_raw("a")
+    check("a == z after merge", st == 200 and a == b"z", (st, a))
+
+
+def test_truncated_push_rollback():
+    print("\n[12] truncated body -> push fails, counters/items/sandbox/scope restored")
+    # ---- Content-Length not satisfied
+    put_file("t1", "hello")
+    sid = open_stream()
+    payload = b"<ed><p>t1</p><o>hello</o><n>CHANGED</n></ed>"
+    sock = raw_conn()
+    sock.sendall(raw_push_head(sid, "Content-Length: %d\r\nConnection: close\r\n"
+                                    % (len(payload) + 500)).encode() + payload)
+    sock.shutdown(socket.SHUT_WR)  # EOF long before Content-Length is met
+    st, _h, resp = read_http_response(sock)
+    sock.close()
+    try:
+        err = json.loads(resp.decode("utf-8"))
+    except Exception:
+        err = {}
+    check("short Content-Length -> 400 truncated_body",
+          st == 400 and err.get("error") == "truncated_body", (st, resp[:200]))
+    ok = wait_until(lambda: (lambda s: s.get("bytes_received") == 0
+                             and not s.get("push_active"))(
+                        j("GET", "/api/streams/%s" % sid)[1]))
+    check("rollback visible on the stream", ok)
+    st, s = j("GET", "/api/streams/%s" % sid)
+    check("counters restored to pre-push",
+          s.get("bytes_received") == 0 and s.get("blocks") == 0
+          and s.get("items_ok") == 0 and s.get("items_rejected") == 0
+          and s.get("explain_bytes") == 0, s)
+    check("conflict-check scope restored (touched empty)",
+          s.get("touched_files") == [], s.get("touched_files"))
+    check("stream still open after truncated push", s.get("status") == "open", s.get("status"))
+    st, items = j("GET", "/api/streams/%s/items" % sid)
+    check("item log rolled back", items.get("count") == 0 and items.get("items") == [], items)
+    # sandbox rolled back: the pre-truncation edit left no trace
+    st, body = push(sid, ed("t1", "hello", "world"))
+    check("push after rollback sees original bytes",
+          st == 200 and body.get("items_ok") == 1, body)
+    st, m = finish(sid)
+    check("merge after rollback", st == 200 and m.get("status") == "merged", (st, m))
+    st, t = get_raw("t1")
+    check("t1 == world (truncated edit left no trace)", st == 200 and t == b"world", (st, t))
+
+    # ---- chunked body without terminal chunk
+    put_file("t2", "keep")
+    sid = open_stream()
+    payload = b"<ed><p>t2</p><o>keep</o><n>LOST</n></ed>"
+    sock = raw_conn()
+    sock.sendall(raw_push_head(sid, "Transfer-Encoding: chunked\r\n"
+                                    "Connection: close\r\n").encode())
+    sock.sendall(("%x\r\n" % len(payload)).encode() + payload + b"\r\n")
+    sock.shutdown(socket.SHUT_WR)  # missing the terminal 0-chunk
+    st, _h, resp = read_http_response(sock)
+    sock.close()
+    check("chunked without terminal chunk -> 400", st == 400, (st, resp[:200]))
+    ok = wait_until(lambda: (lambda s: s.get("bytes_received") == 0
+                             and not s.get("push_active"))(
+                        j("GET", "/api/streams/%s" % sid)[1]))
+    check("chunked rollback visible", ok)
+    st, s = j("GET", "/api/streams/%s" % sid)
+    check("chunked truncation fully rolled back",
+          s.get("bytes_received") == 0 and s.get("blocks") == 0
+          and s.get("touched_files") == [] and s.get("status") == "open", s)
+    st, t = get_raw("t2")
+    check("workspace untouched by truncated push", st == 200 and t == b"keep", (st, t))
+    st, body = push(sid, ed("t2", "keep", "kept"))
+    st, m = finish(sid)
+    check("stream usable after chunked rollback",
+          st == 200 and m.get("status") == "merged", (st, m))
+    st, t = get_raw("t2")
+    check("t2 == kept", st == 200 and t == b"kept", (st, t))
+
+
+def test_oversize_timing_and_resume():
+    print("\n[13] >64KiB bad item waits for </ed>; mid-char/mid-tag resume")
+    put_file("ov2", "keep-me")
+    sid = open_stream()
+    st, body = push(sid, b"<ed><p>ov2</p><o>" + b"z" * 70000)  # crosses 64KiB, no close yet
+    check("oversize prefix accepted", st == 200, (st, body))
+    check("no bad item before </ed> arrives",
+          body.get("bad_items") == 0 and body.get("blocks") == 0, body)
+    st, body = push(sid, b"</o><n>x</n></ed>")
+    check("exactly one bad item once </ed> arrives",
+          body.get("bad_items") == 1 and body.get("blocks") == 1, body)
+    reasons = [i.get("reason") for i in body.get("recent_items", [])]
+    check("bad reason body_too_large", "body_too_large" in reasons, reasons)
+    st, body = push(sid, ed("ov2", "keep-me", "still-ok"))
+    check("following block parsed normally", st == 200 and body.get("items_ok") == 1, body)
+    st, m = finish(sid)
+    check("merge ok after split oversize block", st == 200 and m.get("status") == "merged", (st, m))
+    st, t = get_raw("ov2")
+    check("sibling edit applied", st == 200 and t == b"still-ok", (st, t))
+
+    # unclosed oversize body at finish -> 422 unclosed_ed, zero bad items
+    sid = open_stream()
+    push(sid, b"<ed>" + b"y" * 70000)
+    st, body = finish(sid)
+    check("unclosed oversize -> 422 unclosed_ed",
+          st == 422 and body.get("reason") == "unclosed_ed", (st, body))
+    check("no bad item recorded for unclosed oversize",
+          body.get("bad_items") == 0 and body.get("blocks") == 0, body)
+
+    # ---- resume after splits inside a multibyte char / inside a tag, with a
+    # truncated (rolled-back) push in between: result == one-shot of the
+    # successfully pushed bytes.
+    payload = "说明文字<".encode("utf-8") + ed("t3", "ALPHA", "贝塔") + "尾".encode("utf-8")
+    put_file("t3", "前缀ALPHA后缀")
+    sid0 = open_stream()
+    st, b0 = push(sid0, payload)
+    check("one-shot reference push", st == 200 and b0.get("items_ok") == 1, (st, b0))
+    st, m0 = finish(sid0)
+    check("one-shot reference merge", st == 200 and m0.get("status") == "merged", (st, m0))
+    ref_explain = m0.get("explain_bytes")
+
+    cuts = {
+        "mid-char": payload.index("贝".encode("utf-8")) + 1,   # inside 贝 (3-byte char)
+        "mid-tag": payload.index(b"<ed>") + 2,                 # inside the <ed> tag
+    }
+    for name, cut in cuts.items():
+        put_file("t3", "前缀ALPHA后缀")
+        sid = open_stream()
+        st, b1 = push(sid, payload[:cut])
+        check("%s: first fragment pushed" % name, st == 200, (st, b1))
+        # a truncated push in the middle is discarded entirely
+        frag = payload[cut:cut + 8]
+        sock = raw_conn()
+        sock.sendall(raw_push_head(sid, "Content-Length: %d\r\nConnection: close\r\n"
+                                        % (len(frag) + 100)).encode() + frag)
+        sock.shutdown(socket.SHUT_WR)
+        st, _h, _r = read_http_response(sock)
+        sock.close()
+        check("%s: middle truncated push -> 400" % name, st == 400, st)
+        wait_until(lambda: not j("GET", "/api/streams/%s" % sid)[1].get("push_active"))
+        st, mid = j("GET", "/api/streams/%s" % sid)
+        check("%s: counters resumed at end of first fragment" % name,
+              mid.get("bytes_received") == len(payload[:cut]), mid.get("bytes_received"))
+        st, b2 = push(sid, payload[cut:])
+        check("%s: continuation pushed" % name, st == 200, (st, b2))
+        check("%s: counters equal one-shot" % name,
+              b2.get("explain_bytes") == ref_explain and b2.get("blocks") == 1
+              and b2.get("items_ok") == 1 and b2.get("items_rejected") == 0, b2)
+        st, m = finish(sid)
+        check("%s: merge ok" % name, st == 200 and m.get("status") == "merged", (st, m))
+        st, t = get_raw("t3")
+        check("%s: file identical to one-shot" % name,
+              st == 200 and t == "前缀贝塔后缀".encode("utf-8"), (st, t))
 
 
 def test_metrics():

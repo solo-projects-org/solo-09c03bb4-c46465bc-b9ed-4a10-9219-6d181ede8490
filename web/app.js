@@ -216,8 +216,10 @@ function renderStatus(s) {
   state.streamStatus = s.status;
   $("stream-id").textContent = "流 " + s.id + (s.released ? "（快照已释放）" : "");
   const pill = $("stream-status-pill");
-  pill.textContent = s.status;
+  const inflight = s.push_active && s.status === "open";
+  pill.textContent = inflight ? s.status + "·推送中" : s.status;
   pill.className = "status-pill status-" + s.status;
+  pill.title = inflight ? "有推送请求正在进行：合入/取消会立即报忙（409），不写文件也不关流" : "";
 
   $("stat-bytes").textContent = s.bytes_received.toLocaleString();
   $("stat-explain").textContent = s.explain_bytes.toLocaleString();
@@ -451,6 +453,16 @@ async function finishStream(action) {
       setMsg($("stream-msg"), "流作废: " + body.reason, "err");
     }
   } catch (e) {
+    if (e.status === 409 && e.body &&
+        (e.body.busy || e.body.error === "stream_busy" || e.body.code === "stream_busy")) {
+      // 推送期间合入/取消：服务端立即报忙，未写文件也未关流。流仍在进行，
+      // 保持轮询，等推送完成后可再次点击。
+      showBanner("warn", "⏳ 推送进行中：" + (action === "cancel" ? "取消" : "合入") +
+        " 已立即报忙（409 stream_busy），未写任何文件、流未关闭。请等推送完成后重试。");
+      setMsg($("stream-msg"), "流忙：有推送在进行，稍后再试", "err");
+      pollStatus();
+      return;
+    }
     stopPolling();
     if (e.status === 409 && e.body && e.body.conflicts) {
       renderStatus(e.body);

@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Dict, Optional
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from .stream import StreamClosed, StreamManager
+from .stream import StreamBusy, StreamClosed, StreamManager
 from .workspace import Workspace, WorkspaceError
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
@@ -33,12 +33,14 @@ API_INDEX = {
         "directive": "<ed><p>PATH</p><o>OLD</o><n>NEW</n></ed>",
         "rules": [
             "bytes outside <ed>...</ed> are explanation bytes (stray '<' included)",
-            "raw body <= 65536 bytes; larger blocks skip to </ed> and record one bad item",
+            "raw body <= 65536 bytes; larger blocks record exactly one bad item once the closing </ed> has fully arrived",
             "exactly one <p>/<o>/<n>, whitespace only between fields",
             "entities decoded in one pass: &lt; &gt; &amp; &quot; &apos;",
             "p must exist in the snapshot sandbox; o non-empty with one unique start",
             "replacement result must be <= 262144 bytes; otherwise only that item is rejected",
             "bad UTF-8 in the stream or an unclosed <ed> voids the whole stream at finish",
+            "each /push request is atomic: a truncated body (short Content-Length or missing terminal chunk) fails 400 and rolls back counters, items, sandbox and touched-files",
+            "while a push is in flight, finish/merge/cancel return 409 stream_busy without writing files or closing the stream",
         ],
     },
     "endpoints": [
@@ -55,8 +57,8 @@ API_INDEX = {
         {"method": "GET", "path": "/api/streams", "desc": "recent streams"},
         {"method": "GET", "path": "/api/streams/{id}", "desc": "query in-flight status/counters"},
         {"method": "GET", "path": "/api/streams/{id}/items?limit=&offset=&tail=1", "desc": "paginated item log"},
-        {"method": "POST", "path": "/api/streams/{id}/push", "desc": "push raw bytes (octet-stream) or JSON {chunk|data|text}"},
-        {"method": "POST", "path": "/api/streams/{id}/finish", "desc": "finish; JSON {action:'merge'|'cancel'} (default merge)"},
+        {"method": "POST", "path": "/api/streams/{id}/push", "desc": "push raw bytes (octet-stream) or JSON {chunk|data|text}; atomic per request: truncated body -> 400 truncated_body with full rollback of counters/items/sandbox/touched"},
+        {"method": "POST", "path": "/api/streams/{id}/finish", "desc": "finish; JSON {action:'merge'|'cancel'} (default merge); 409 stream_busy while a push is in flight"},
         {"method": "POST", "path": "/api/streams/{id}/merge", "desc": "finish with merge"},
         {"method": "POST", "path": "/api/streams/{id}/cancel", "desc": "finish with cancel"},
     ],
@@ -70,9 +72,9 @@ API_INDEX = {
     ],
     "status_codes": {
         "200": "ok (merge/cancel result in body.status)",
-        "400": "bad request / invalid path / bad UTF-8",
+        "400": "bad request / invalid path / bad UTF-8 / truncated_body (body shorter than Content-Length or missing terminal chunk; push fully rolled back)",
         "404": "unknown stream or file",
-        "409": "merge conflict; body.conflicts lists changed files; workspace untouched",
+        "409": "merge conflict (body.conflicts) / stream closed / stream_busy (push in flight: finish rejected with no side effects)",
         "413": "file or body too large",
         "422": "stream voided (bad_utf8 / unclosed_ed)",
     },
@@ -95,6 +97,13 @@ _STATIC_RE = re.compile(r"^/(?P<name>app\.js|styles\.css|favicon\.ico)$")
 
 class BodyTooLarge(Exception):
     pass
+
+
+class TruncatedBody(Exception):
+    """The request body ended before it was complete: fewer bytes than
+    Content-Length, a chunked body without its terminal zero chunk, or
+    malformed chunk framing.  Nothing may be treated as successfully
+    received in this case."""
 
 
 class App:
@@ -175,18 +184,20 @@ def make_handler(app: App):
 
         def _send(self, status: int, data: bytes, ctype: str = "application/json; charset=utf-8",
                   extra_headers=None) -> None:
-            self.send_response(status)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(data)))
-            self._cors()
-            for k, v in (extra_headers or []):
-                self.send_header(k, v)
-            self.end_headers()
-            if self.command != "HEAD":
-                try:
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                self._cors()
+                for k, v in (extra_headers or []):
+                    self.send_header(k, v)
+                self.end_headers()
+                if self.command != "HEAD":
                     self.wfile.write(data)
-                except BrokenPipeError:
-                    pass
+            except OSError:
+                # Client went away (e.g. it truncated its own request and
+                # closed before reading the error response).
+                self.close_connection = True
 
         def send_json(self, status: int, obj: Dict) -> None:
             data = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -211,20 +222,32 @@ def make_handler(app: App):
                     pass
 
         def _body_chunks(self):
+            """Yield request-body blocks (<= 64 KiB each).
+
+            Raises :class:`TruncatedBody` when the body ends early: fewer
+            bytes than Content-Length, a chunked body whose terminal zero
+            chunk never arrives, or malformed chunk framing.  Callers must
+            treat the request as failed in that case (no partial success).
+            """
             te = (self.headers.get("Transfer-Encoding") or "").lower()
             if "chunked" in te:
                 while True:
-                    line = self.rfile.readline()
+                    line = self.rfile.readline(65544)
                     if not line:
-                        return
+                        raise TruncatedBody(
+                            "connection closed before the terminal chunk")
+                    if not line.endswith(b"\n"):
+                        raise TruncatedBody("chunk size line too long or unterminated")
                     size_part = line.strip().split(b";", 1)[0]
                     try:
                         size = int(size_part, 16)
                     except ValueError:
-                        return
+                        raise TruncatedBody("malformed chunk size line")
                     if size == 0:
+                        # Terminal chunk received: consume optional trailers
+                        # up to the blank line.  The body is complete now.
                         while True:
-                            tail = self.rfile.readline()
+                            tail = self.rfile.readline(65544)
                             if tail in (b"\r\n", b"\n", b""):
                                 break
                         return
@@ -232,10 +255,19 @@ def make_handler(app: App):
                     while remaining > 0:
                         chunk = self.rfile.read(min(65536, remaining))
                         if not chunk:
-                            return
+                            raise TruncatedBody(
+                                "connection closed inside chunk data")
                         yield chunk
                         remaining -= len(chunk)
-                    self.rfile.read(2)  # CRLF after chunk data
+                    got = bytearray()
+                    while len(got) < 2:  # CRLF after chunk data
+                        part = self.rfile.read(2 - len(got))
+                        if not part:
+                            raise TruncatedBody(
+                                "connection closed after chunk data")
+                        got.extend(part)
+                    if bytes(got) != b"\r\n":
+                        raise TruncatedBody("malformed chunk terminator")
             else:
                 try:
                     n = int(self.headers.get("Content-Length") or 0)
@@ -244,7 +276,8 @@ def make_handler(app: App):
                 while n > 0:
                     chunk = self.rfile.read(min(65536, n))
                     if not chunk:
-                        break
+                        raise TruncatedBody(
+                            "received fewer bytes than Content-Length")
                     yield chunk
                     n -= len(chunk)
 
@@ -386,6 +419,9 @@ def make_handler(app: App):
                 self.send_error_json(404, "not_found", "unknown route: %s" % path)
             except BodyTooLarge:
                 self.send_error_json(413, "body_too_large", "request body exceeds limit")
+            except TruncatedBody as exc:
+                self.close_connection = True
+                self.send_error_json(400, "truncated_body", str(exc))
             except WorkspaceError as exc:
                 self.send_error_json(exc.status, exc.code, exc.message)
             except Exception as exc:  # noqa: BLE001
@@ -403,6 +439,9 @@ def make_handler(app: App):
                 self.send_error_json(404, "not_found", "unknown route: %s" % path)
             except BodyTooLarge:
                 self.send_error_json(413, "body_too_large", "request body exceeds limit")
+            except TruncatedBody as exc:
+                self.close_connection = True
+                self.send_error_json(400, "truncated_body", str(exc))
             except WorkspaceError as exc:
                 self.send_error_json(exc.status, exc.code, exc.message)
             except Exception as exc:  # noqa: BLE001
@@ -563,6 +602,14 @@ def make_handler(app: App):
 
             self.send_error_json(404, "not_found", "unknown stream action: %s" % action)
 
+        def _begin_push(self, sess) -> None:
+            try:
+                sess.begin_push()
+            except StreamClosed as exc:
+                raise WorkspaceError(409, "stream_closed", str(exc)) from exc
+            except StreamBusy as exc:
+                raise WorkspaceError(409, "stream_busy", str(exc)) from exc
+
         def _handle_push(self, sess) -> None:
             ctype = self.headers.get("Content-Type", "") or ""
             if "application/json" in ctype:
@@ -590,19 +637,32 @@ def make_handler(app: App):
                     else:
                         raise WorkspaceError(400, "bad_request",
                                              "push JSON needs string 'chunk'")
+                self._begin_push(sess)
+                ok = False
                 try:
                     sess.push(data)
+                    ok = True
                 except StreamClosed as exc:
                     raise WorkspaceError(409, "stream_closed", str(exc)) from exc
+                finally:
+                    sess.end_push(ok)
                 return self.send_json(200, sess.snapshot())
 
             # Raw byte stream: feed fixed-size blocks straight into the
-            # parser so a 16 MiB push never lives whole in memory.
+            # parser so a 16 MiB push never lives whole in memory.  The
+            # whole request is one transaction: if the body is truncated
+            # (short Content-Length / missing terminal chunk) every effect
+            # of this push is rolled back and the request fails.
+            self._begin_push(sess)
+            ok = False
             try:
                 for chunk in self._body_chunks():
                     sess.push(chunk)
+                ok = True
             except StreamClosed as exc:
                 raise WorkspaceError(409, "stream_closed", str(exc)) from exc
+            finally:
+                sess.end_push(ok)
             self.send_json(200, sess.snapshot())
 
         # ----------------------------------------------------------- errors

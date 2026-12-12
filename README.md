@@ -7,8 +7,12 @@
   收尾**合入**或**取消**，结流即释放快照；
 - 增量识别 `<ed>…</ed>` 指令，**任意字节切分**（含劈开多字节 UTF-8 / 标签）
   与整块结果一致，内存有界；
-- 外层字节（含散落 `<`）只计**说明字节**；体内原字节 ≤ 64 KiB，超限跳到闭合
-  并只记 **1 个坏项**；单遍解码 5 种 XML 实体；
+- 外层字节（含散落 `<`）只计**说明字节**；体内原字节 ≤ 64 KiB，超限则等
+  `</ed>` 收齐后只记 **1 个坏项**；单遍解码 5 种 XML 实体；
+- **单次推送是事务**：实收字节少于 Content-Length 或 chunked 缺结束块 →
+  推送失败（400），计数 / 明细 / 沙箱 / 冲突检查范围全部回滚到推送前；
+- **推送期间合入立即报忙**（409 `stream_busy`），不写文件也不关流；
+  推送完成后再合入即可；
 - 沙箱逐项校验（p 存在、o 非空且唯一匹配起点、换 n 后 ≤ 256 KiB），
   失败只拒该项并记因；坏 UTF-8 / 未闭合在收尾时**作废整流**；
 - 合入只核本流所改文件：未变则**原子写回**，已变返回 **409** 并列出冲突文件，
@@ -76,8 +80,8 @@ WORKSPACE_ROOT=/tmp/ws PORTS=8080 python3 run.py
 | POST | `/api/streams` | 开流、构建快照；返回流状态（含 `id`、快照清单） |
 | GET | `/api/streams/{id}` | 查在途：计数、`explain_bytes`、条目计数、最近明细、`fatal`、`touched_files` |
 | GET | `/api/streams/{id}/items?limit=&offset=&tail=1` | 分页读取逐条 JSONL 日志 |
-| POST | `/api/streams/{id}/push` | 推字节：原始 body（`application/octet-stream`，按 64 KiB 流式喂入解析器）或 JSON `{"chunk":"…"}` / `{"chunk_b64":"…"}` |
-| POST | `/api/streams/{id}/finish` | 收尾；JSON `{"action":"merge"|"cancel"}`，默认 merge |
+| POST | `/api/streams/{id}/push` | 推字节：原始 body（`application/octet-stream`，按 64 KiB 流式喂入解析器）或 JSON `{"chunk":"…"}` / `{"chunk_b64":"…"}`；单次请求原子生效，截断则 400 并整体回滚 |
+| POST | `/api/streams/{id}/finish` | 收尾；JSON `{"action":"merge"|"cancel"}`，默认 merge；推送进行中返回 409 `stream_busy`（无副作用） |
 | POST | `/api/streams/{id}/merge` | 直接合入 |
 | POST | `/api/streams/{id}/cancel` | 取消并释放快照 |
 | GET | `/api/metrics` | 进程 RSS / VmHWM、线程数、流计数 |
@@ -92,8 +96,11 @@ WORKSPACE_ROOT=/tmp/ws PORTS=8080 python3 run.py
 ### 状态码
 
 - `200/201` 成功（合入 / 取消结果看 body 的 `status`：`merged` / `cancelled`）；
-- `400` 路径非法 / JSON 错误 / 非 UTF-8；`404` 文件或流不存在；
-- `409` 流已关闭，或**合入冲突**：`{error:"conflict", conflicts:[{path,snapshot,current}], conflict_paths:[…]}`，工作区未被修改；
+- `400` 路径非法 / JSON 错误 / 非 UTF-8 / **请求体截断**（`truncated_body`：
+  实收字节少于 Content-Length 或 chunked 缺结束块；推送已整体回滚）；
+- `404` 文件或流不存在；
+- `409` 流已关闭；**推送进行中**（`stream_busy`，合入/取消被拒且无副作用）；
+  或**合入冲突**：`{error:"conflict", conflicts:[{path,snapshot,current}], conflict_paths:[…]}`，工作区未被修改；
 - `413` 文件 > 256 KiB 或请求体超限；
 - `422` 整流作废：`{status:"invalid", reason:"bad_utf8"|"unclosed_ed"}`。
 
@@ -105,8 +112,9 @@ WORKSPACE_ROOT=/tmp/ws PORTS=8080 python3 run.py
 
 - 标签外的所有字节（包括另一个散落的 `<`、说明文字、分片残余）计入
   `explain_bytes`；只有完整匹配的 `<ed>…</ed>` 构成指令块。
-- 体内**原始字节**（标签 + 字段文本）上限 65536；第 65537 字节起的块进入跳过
-  状态，扫描到 `</ed>` 后只产出 1 条 `rejected / body_too_large`，后续块正常。
+- 体内**原始字节**（标签 + 字段文本）上限 65536；超出上限的块进入跳过
+  状态，**等 `</ed>` 收齐后**只产出 1 条 `rejected / body_too_large`，
+  后续块正常；若直到收尾都未闭合，则按未闭合处理（422），不记坏项。
 - 体必须严格为 `WS? <p>…</p> WS <o>…</o> WS <n>…</n> WS?`，六个字段标签各
   出现一次（无重名），字段间仅空白；内部文本单遍解码
   `&lt; → <`、`&gt; → >`、`&amp; → &`、`&quot; → "`、`&apos; → '`
@@ -120,6 +128,13 @@ WORKSPACE_ROOT=/tmp/ws PORTS=8080 python3 run.py
   全部通过才以 temp+rename 的 copy-up 方式改沙箱（快照树用硬链接指向工作区，
   沙箱内替换不会动真实文件），并记录 `ok`（含 start、前后大小）。
 - 同一流内多个块按到达顺序作用于同一沙箱文件，后续块可见前序结果。
+- **单次推送原子生效**：同一流同一时间只允许一个推送在途（并发推送得到
+  409 `stream_busy`）；推送期间合入 / 取消立即报忙（409 `stream_busy`），
+  不写文件也不关流。请求体截断（实收字节少于 Content-Length，或 chunked
+  缺结束块）→ 本次推送 400 失败，计数、明细、沙箱与冲突检查范围
+  （touched 集合）全部回滚到推送前；此前即使停在汉字或标签中间，
+  后续推送仍能接着推，且无论在哪切分，结果都与一次送入所有成功推送的
+  字节相同。
 - 流级致命：推送字节中出现非法 UTF-8（增量解码器跨分片校验），或收尾时解析器
   仍处于 `<ed>` 体内（未闭合）→ `finish` 返回 422，**不做任何合入**。
 - 合入：在全局工作区锁内对 `touched_files` 逐个重算 SHA-256+size 与开流清单
@@ -155,18 +170,21 @@ BASE_URL=http://127.0.0.1:8080 python3 scripts/example.py
 
 ```bash
 python3 scripts/test_parser.py   # 解析器性质测试：每个字节边界切分等价、64KiB 边界等
-python3 scripts/selftest.py     # 起真实服务跑 84 项 HTTP 端到端断言（或 BASE_URL=… 测已运行服务）
+python3 scripts/selftest.py     # 起真实服务跑 136 项 HTTP 端到端断言（或 BASE_URL=… 测已运行服务）
 python3 scripts/stress.py       # 100 文件/24MiB + 16 路各 16MiB（含 2MiB 坏项），断言峰值 RSS ≤ 64MiB
 ```
 
-最近一次本机结果：解析器全部通过；selftest `PASS=84 FAIL=0`；
-selftest 后服务常驻 RSS ≈ 24 MiB。压力脚本输出服务 VmHWM 与每路计数。
+最近一次本机结果：解析器全部通过；selftest `PASS=136 FAIL=0`；
+stress 峰值 RSS ≈ 48 MiB（≤ 64 MiB）。
 
 ## 内存设计要点
 
 - 推送 body 以 64 KiB 块读取并直接喂状态机，**从不拼接整条大流**；
 - 外层扫描用 `bytearray.find` + 游标压缩，只保留 ≤4 字节的跨块标签前缀；
 - `<ed>` 体内缓冲上限 64 KiB，超限即丢弃缓冲进入跳过扫描；
+- 推送事务的检查点同样**有界**：解析器状态 ≤ 64 KiB、UTF-8 解码器挂起字节
+  ≤ 3 B、最近 100 条环形窗口；沙箱回滚备份用硬链接（不写内存），
+  仅在本次推送真正改写的文件上建立；
 - 条目只在内存保留最近 100 条环形窗口，完整明细追加到会话目录的
   `items.jsonl`（分页读取，不整表入内存）；
 - 快照沙箱用硬链接（失败回退复制），编辑按文件 copy-up 落盘，进程内不缓存
